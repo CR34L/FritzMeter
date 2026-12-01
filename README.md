@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon-1024.png" width="160" alt="FritzMeter icon"></p>
+
 # FritzMeter
 
 A tiny macOS menu bar app that shows the **live internet upload and download rate of your FRITZ!Box** — the traffic of your whole network, not just your Mac. Think MenuMeters or iStat Menus, but for the router.
@@ -9,6 +11,7 @@ A tiny macOS menu bar app that shows the **live internet upload and download rat
 
 - Two-line readout in **Mbit/s or MB/s**, refreshed every 1–30 seconds
 - Configurable colors: download, upload, and a warning color when the line is more than 80 % busy
+- **Alerts:** a macOS notification when download or upload stays above your threshold for a chosen time (once per crossing, re-armed below 90 %)
 - Menu with current rates, your line's maximum speed, a link to the FRITZ!Box UI and "Launch at Login"
 - Single Swift file, no dependencies, universal binary (Apple silicon and Intel)
 
@@ -36,6 +39,8 @@ cd FritzMeter
 ### Local network permission
 
 macOS asks whether FritzMeter may access devices on your local network. Click **Allow**, otherwise it shows `–` and the menu says *FRITZ!Box not reachable*. You can change this later in *System Settings → Privacy & Security → Local Network*.
+
+If you enable alerts, macOS also asks for permission to show notifications.
 
 Because the app is signed ad hoc, macOS treats every rebuild as a new app and asks again.
 

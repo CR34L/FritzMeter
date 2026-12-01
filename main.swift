@@ -7,6 +7,7 @@
 import Cocoa
 import Security
 import ServiceManagement
+import UserNotifications
 
 // MARK: - Settings
 
@@ -46,6 +47,23 @@ enum Settings {
         d.set(try? NSKeyedArchiver.archivedData(withRootObject: c, requiringSecureCoding: true), forKey: key)
     }
     static func resetColors() { for k in defaultColors.keys { d.removeObject(forKey: k) } }
+
+    // Alerts. Thresholds are stored in bytes per second, independent of the display unit.
+    static var downAlertOn: Bool { get { d.bool(forKey: "downAlertOn") } set { d.set(newValue, forKey: "downAlertOn") } }
+    static var upAlertOn: Bool { get { d.bool(forKey: "upAlertOn") } set { d.set(newValue, forKey: "upAlertOn") } }
+    static var downAlertBytes: Double {
+        get { let v = d.double(forKey: "downAlertBytes"); return v > 0 ? v : 50_000_000 / 8 }
+        set { d.set(newValue, forKey: "downAlertBytes") }
+    }
+    static var upAlertBytes: Double {
+        get { let v = d.double(forKey: "upAlertBytes"); return v > 0 ? v : 20_000_000 / 8 }
+        set { d.set(newValue, forKey: "upAlertBytes") }
+    }
+    /// How long the rate must stay above the threshold before notifying.
+    static var alertAfter: Double {
+        get { d.object(forKey: "alertAfter") == nil ? 10 : d.double(forKey: "alertAfter") }
+        set { d.set(newValue, forKey: "alertAfter") }
+    }
 }
 
 enum Keychain {
@@ -223,6 +241,48 @@ func fmt(_ bytesPerSec: Double, unit: String = Settings.unit) -> String {
     return m >= 100 ? String(format: "%.0f", m) : m >= 10 ? String(format: "%.1f", m) : String(format: "%.2f", m)
 }
 func unitLabel(_ unit: String = Settings.unit) -> String { unit == "mbyte" ? "MB/s" : "Mbit/s" }
+func toUnit(_ bytesPerSec: Double, _ unit: String) -> Double { unit == "mbyte" ? bytesPerSec / 1_000_000 : bytesPerSec * 8 / 1_000_000 }
+func fromUnit(_ value: Double, _ unit: String) -> Double { unit == "mbyte" ? value * 1_000_000 : value * 1_000_000 / 8 }
+
+// MARK: - Alerts
+
+/// Fires once when a rate stays above its threshold for `Settings.alertAfter` seconds,
+/// and re-arms after the rate has dropped below 90 % of the threshold.
+final class AlertTracker {
+    let name: String
+    private var aboveSince: Date?
+    private var fired = false
+    init(name: String) { self.name = name }
+
+    func reset() { aboveSince = nil; fired = false }
+
+    func update(_ value: Double?, threshold: Double, enabled: Bool) {
+        guard enabled, let value else { aboveSince = nil; return }
+        if value >= threshold {
+            let since = aboveSince ?? Date()
+            aboveSince = since
+            if !fired && Date().timeIntervalSince(since) >= Settings.alertAfter {
+                fired = true
+                notify(value: value, threshold: threshold)
+            }
+        } else if value < threshold * 0.9 {
+            aboveSince = nil
+            fired = false
+        }
+    }
+
+    private func notify(value: Double, threshold: Double) {
+        let c = UNMutableNotificationContent()
+        c.title = "\(name) above \(fmt(threshold)) \(unitLabel())"
+        c.body = "Currently \(fmt(value)) \(unitLabel()) on your FRITZ!Box."
+        c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "fritzmeter-\(name)", content: c, trigger: nil))
+    }
+}
+
+func requestNotificationPermission() {
+    UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+}
 
 // MARK: - Settings window
 
@@ -231,6 +291,13 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
     let intervalPopup = NSPopUpButton()
     let unitPopup = NSPopUpButton()
     let downWell = NSColorWell(), upWell = NSColorWell(), alertWell = NSColorWell()
+    let downAlertCheck = NSButton(checkboxWithTitle: "above", target: nil, action: nil)
+    let upAlertCheck = NSButton(checkboxWithTitle: "above", target: nil, action: nil)
+    let downAlertField = NSTextField(), upAlertField = NSTextField()
+    let downAlertUnit = NSTextField(labelWithString: ""), upAlertUnit = NSTextField(labelWithString: "")
+    let alertAfterPopup = NSPopUpButton()
+    static let alertDelays: [Double] = [0, 5, 10, 30, 60, 300]
+    private var shownUnit = "mbit"
     let statusLabel = NSTextField(wrappingLabelWithString: "")
     var onSave: (() -> Void)?
     static let intervals: [Double] = [1, 2, 3, 5, 10, 30]
@@ -254,6 +321,25 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         }
         let resetColors = NSButton(title: "Reset colors", target: self, action: #selector(resetColors))
         resetColors.controlSize = .small
+        let numberFormatter = NumberFormatter()
+        numberFormatter.numberStyle = .decimal
+        numberFormatter.minimum = 0.01
+        numberFormatter.maximumFractionDigits = 2
+        for f in [downAlertField, upAlertField] {
+            f.formatter = numberFormatter
+            f.alignment = .right
+            f.translatesAutoresizingMaskIntoConstraints = false
+            f.widthAnchor.constraint(equalToConstant: 70).isActive = true
+        }
+        unitPopup.target = self
+        unitPopup.action = #selector(unitChanged)
+        for d in Self.alertDelays {
+            alertAfterPopup.addItem(withTitle: d == 0 ? "immediately" : d < 60 ? "\(Int(d)) seconds" : "\(Int(d / 60)) minute\(d == 60 ? "" : "s")")
+        }
+        func alertRow(_ check: NSButton, _ field: NSTextField, _ unit: NSTextField) -> NSStackView {
+            let row = NSStackView(views: [check, field, unit]); row.spacing = 6
+            return row
+        }
         func wellRow(_ well: NSColorWell, _ note: String) -> NSStackView {
             let l = NSTextField(labelWithString: note)
             l.textColor = .secondaryLabelColor; l.font = .systemFont(ofSize: 11)
@@ -277,11 +363,14 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
             [NSTextField(labelWithString: "Upload color:"), wellRow(upWell, "above 1 Mbit/s")],
             [NSTextField(labelWithString: "Line full color:"), wellRow(alertWell, "above 80 % of the line rate")],
             [NSGridCell.emptyContentView, resetColors],
+            [NSTextField(labelWithString: "Download alert:"), alertRow(downAlertCheck, downAlertField, downAlertUnit)],
+            [NSTextField(labelWithString: "Upload alert:"), alertRow(upAlertCheck, upAlertField, upAlertUnit)],
+            [NSTextField(labelWithString: "Notify after:"), alertAfterPopup],
         ])
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
         grid.column(at: 1).width = 300
-        for i in 5...7 { grid.row(at: i).yPlacement = .center }
+        for i in [5, 6, 7, 9, 10] { grid.row(at: i).yPlacement = .center }
 
         let test = NSButton(title: "Test", target: self, action: #selector(testConnection))
         let save = NSButton(title: "Save", target: self, action: #selector(save))
@@ -313,6 +402,13 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         let idx = Self.intervals.firstIndex(of: Settings.interval) ?? 1
         intervalPopup.selectItem(at: idx)
         unitPopup.selectItem(at: Settings.unit == "mbyte" ? 1 : 0)
+        shownUnit = Settings.unit
+        downAlertCheck.state = Settings.downAlertOn ? .on : .off
+        upAlertCheck.state = Settings.upAlertOn ? .on : .off
+        downAlertField.doubleValue = (toUnit(Settings.downAlertBytes, shownUnit) * 100).rounded() / 100
+        upAlertField.doubleValue = (toUnit(Settings.upAlertBytes, shownUnit) * 100).rounded() / 100
+        downAlertUnit.stringValue = unitLabel(shownUnit); upAlertUnit.stringValue = unitLabel(shownUnit)
+        alertAfterPopup.selectItem(at: Self.alertDelays.firstIndex(of: Settings.alertAfter) ?? 2)
         loadColors()
         statusLabel.stringValue = ""
         window?.center()
@@ -351,12 +447,29 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         Settings.password = passField.stringValue
         Settings.interval = Self.intervals[max(0, intervalPopup.indexOfSelectedItem)]
         Settings.unit = unitPopup.indexOfSelectedItem == 1 ? "mbyte" : "mbit"
+        Settings.downAlertOn = downAlertCheck.state == .on
+        Settings.upAlertOn = upAlertCheck.state == .on
+        if downAlertField.doubleValue > 0 { Settings.downAlertBytes = fromUnit(downAlertField.doubleValue, shownUnit) }
+        if upAlertField.doubleValue > 0 { Settings.upAlertBytes = fromUnit(upAlertField.doubleValue, shownUnit) }
+        Settings.alertAfter = Self.alertDelays[max(0, alertAfterPopup.indexOfSelectedItem)]
+        if Settings.downAlertOn || Settings.upAlertOn { requestNotificationPermission() }
         Settings.setColor(downWell.color, "downColor")
         Settings.setColor(upWell.color, "upColor")
         Settings.setColor(alertWell.color, "alertColor")
         NSColorPanel.shared.close()
         onSave?()
         close()
+    }
+
+    /// Keeps the alert thresholds equal in bandwidth when switching between Mbit/s and MB/s.
+    @objc func unitChanged() {
+        let newUnit = unitPopup.indexOfSelectedItem == 1 ? "mbyte" : "mbit"
+        guard newUnit != shownUnit else { return }
+        for f in [downAlertField, upAlertField] where f.doubleValue > 0 {
+            f.doubleValue = (toUnit(fromUnit(f.doubleValue, shownUnit), newUnit) * 100).rounded() / 100
+        }
+        shownUnit = newUnit
+        downAlertUnit.stringValue = unitLabel(newUnit); upAlertUnit.stringValue = unitLabel(newUnit)
     }
 
     func loadColors() {
@@ -376,7 +489,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
 
 // MARK: - App
 
-final class App: NSObject, NSApplicationDelegate {
+final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     let infoDown = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -394,8 +507,11 @@ final class App: NSObject, NSApplicationDelegate {
     var line: Rates?
     var last: Rates?
     var timer: Timer?, lineTimer: Timer?
+    let downAlert = AlertTracker(name: "Download"), upAlert = AlertTracker(name: "Upload")
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+        if Settings.downAlertOn || Settings.upAlertOn { requestNotificationPermission() }
         installEditMenu()
         for i in [infoDown, infoUp, infoLine, infoError] { menu.addItem(i) }
         infoError.isHidden = true
@@ -416,6 +532,7 @@ final class App: NSObject, NSApplicationDelegate {
         client.invalidate()
         client = FritzClient(host: Settings.host, username: Settings.username, password: Settings.password)
         line = nil; last = nil
+        downAlert.reset(); upAlert.reset()
         render(nil)
         timer?.invalidate(); lineTimer?.invalidate()
         poll(); pollLine()
@@ -429,6 +546,15 @@ final class App: NSObject, NSApplicationDelegate {
             switch r {
             case .success(let v): self.last = v; self.render(v)
             case .failure(let e): self.last = nil; self.render(nil, error: e)
+            }
+            switch r {
+            case .success(let v):
+                self.downAlert.update(v.down, threshold: Settings.downAlertBytes, enabled: Settings.downAlertOn)
+                self.upAlert.update(v.up, threshold: Settings.upAlertBytes, enabled: Settings.upAlertOn)
+            case .failure(.warmingUp): break
+            case .failure:
+                self.downAlert.update(nil, threshold: 0, enabled: false)
+                self.upAlert.update(nil, threshold: 0, enabled: false)
             }
         }
     }
@@ -498,6 +624,12 @@ final class App: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         appItem.submenu = appMenu
         NSApp.mainMenu = main
+    }
+
+    // Show alerts as banners even while the settings window is in front.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])
     }
 
     @objc func openSettings() { settingsWindow.show() }
